@@ -1,0 +1,11 @@
+# HTTPS certificate is issued automatically by Let's Encrypt for $DOMAIN.
+{$DOMAIN} {
+	# ffmpeg reads uploads through this endpoint inside the container; never expose it.
+	@internal path /internal/*
+	respond @internal 404
+
+	reverse_proxy app:8000 {
+		# Send video bytes to the browser as soon as ffmpeg produces them.
+		flush_interval -1
+	}
+}
