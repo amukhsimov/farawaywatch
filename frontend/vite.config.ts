@@ -9,6 +9,10 @@ export default defineConfig({
       "/ws": { target: "ws://127.0.0.1:8000", ws: true },
     },
   },
+  // The video worker is an ES module (it loads the audio decoders on demand).
+  worker: {
+    format: "es",
+  },
   build: {
     outDir: "dist",
     target: "es2022",

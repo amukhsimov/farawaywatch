@@ -1,4 +1,3 @@
-import type { AudioTrack } from "./api";
 import { escapeHtml, formatTime } from "./format";
 import { icon } from "./icons";
 
@@ -6,7 +5,8 @@ export interface PlayerHandlers {
   onTogglePlay(): void;
   onSeek(position: number): void;
   onJoin(): void;
-  onAudioTrack(index: number): void;
+  /** The host toggles between the local original and the stream viewers get. */
+  onTogglePreview(): void;
 }
 
 export type Overlay =
@@ -64,10 +64,7 @@ export class PlayerUI {
           </div>
           <div class="time" data-ref="time">0:00 / 0:00</div>
           <div class="spacer"></div>
-          <div class="settings">
-            <button class="ctrl" data-ref="settings" title="Звуковая дорожка">${icon("settings")}</button>
-            <div class="settings-menu" data-ref="menu" hidden></div>
-          </div>
+          <button class="ctrl preview-toggle" data-ref="preview" hidden>${icon("eye")}<span data-ref="preview-label"></span></button>
           <button class="ctrl" data-ref="fullscreen" title="Во весь экран (f)">${icon("fullscreen")}</button>
         </div>
       </div>`;
@@ -115,7 +112,7 @@ export class PlayerUI {
     this.buffering = buffering;
   }
 
-  /** Parts of the file already on the server, as [start, end) fractions of the duration. */
+  /** Parts of the movie whose stream is on the server, as [start, end) fractions of the duration. */
   setUploaded(fractions: [number, number][] | null): void {
     this.uploaded = fractions;
   }
@@ -141,28 +138,19 @@ export class PlayerUI {
     this.currentOverlay = overlay;
   }
 
-  setAudioTracks(tracks: AudioTrack[], current: number | null): void {
-    const menu = this.q("menu");
-    const settings = this.q("settings");
-    settings.style.display = tracks.length > 1 ? "" : "none";
-    menu.innerHTML =
-      `<div class="menu-title">Звуковая дорожка</div>` +
-      tracks
-        .map((t, i) => {
-          const label = [t.title, t.language?.toUpperCase()].filter(Boolean).join(" · ") || `Дорожка ${i + 1}`;
-          const details = `${t.codec}${t.channels ? ` ${t.channels}ch` : ""}`;
-          return `<button class="menu-item${t.index === current ? " is-active" : ""}" data-index="${t.index}">
-            <span class="menu-check">${t.index === current ? icon("check") : ""}</span>
-            <span>${escapeHtml(label)}</span><span class="menu-details">${escapeHtml(details)}</span></button>`;
-        })
-        .join("");
-    menu.querySelectorAll<HTMLButtonElement>(".menu-item").forEach((item) =>
-      item.addEventListener("click", (e) => {
-        e.stopPropagation();
-        menu.hidden = true;
-        this.handlers.onAudioTrack(Number(item.dataset.index));
-      }),
-    );
+  /**
+   * Shows the host's "as others see it" switch. `mode` is what is on screen now;
+   * null hides the switch (viewers, or when there is nothing to switch between).
+   */
+  setPreviewToggle(mode: "original" | "preview" | null): void {
+    const button = this.q("preview");
+    button.hidden = mode === null;
+    button.classList.toggle("is-on", mode === "preview");
+    button.title =
+      mode === "preview"
+        ? "Сейчас: сжатый поток, как у зрителей. Нажмите, чтобы вернуться к оригиналу"
+        : "Показать, как видят другие";
+    this.q("preview-label").textContent = mode === "preview" ? "Как у зрителей" : "Как видят другие";
   }
 
   flash(kind: "play" | "pause"): void {
@@ -198,14 +186,7 @@ export class PlayerUI {
       video.volume = value;
       video.muted = value === 0;
     });
-    this.listen(this.q("settings"), "click", (e) => {
-      e.stopPropagation();
-      const menu = this.q("menu");
-      menu.hidden = !menu.hidden;
-    });
-    this.listen(document, "click", () => {
-      this.q("menu").hidden = true;
-    });
+    this.listen(this.q("preview"), "click", () => this.handlers.onTogglePreview());
     video.addEventListener("volumechange", () => {
       this.updateVolumeIcon();
       localStorage.setItem(VOLUME_KEY, String(video.volume));
@@ -354,8 +335,7 @@ export class PlayerUI {
   private scheduleHide(delay: number): void {
     window.clearTimeout(this.hideTimer);
     this.hideTimer = window.setTimeout(() => {
-      const menuOpen = !this.q("menu").hidden;
-      if (this.intentPlaying && this.dragPosition === null && !menuOpen) {
+      if (this.intentPlaying && this.dragPosition === null) {
         this.root.classList.remove("controls-visible");
       }
     }, delay);

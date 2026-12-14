@@ -23,7 +23,7 @@ from pathlib import Path
 
 from fastapi import WebSocket
 
-from .media import Media, MediaStore
+from .store import Media, MediaStore
 from .utils import new_id
 
 log = logging.getLogger(__name__)
@@ -31,6 +31,7 @@ log = logging.getLogger(__name__)
 START_DELAY = 0.6  # seconds between "everyone is ready" and the synchronized start
 STATUS_STALE_AFTER = 15.0  # members that stop reporting are ignored by the gate
 END_EPSILON = 0.3
+DEFAULT_READY_AHEAD = 3.0  # seconds a member must have buffered to count as ready
 
 
 @dataclass
@@ -44,7 +45,7 @@ class Member:
     position: float = 0.0
     seq: int = -1
     status_at: float = 0.0
-    uploads: set[str] = field(default_factory=set)
+    hosting: set[str] = field(default_factory=set)  # media ids this member proved to host
     queue: asyncio.Queue = field(default_factory=asyncio.Queue)
     writer: asyncio.Task | None = None
 
@@ -55,7 +56,7 @@ class Member:
             "joined": self.joined,
             "ready": self.ready,
             "stalled": self.stalled,
-            "uploading": bool(self.uploads),
+            "host": bool(self.hosting),
         }
 
 
@@ -72,7 +73,8 @@ class Room:
         self.updated_at = time.time()
         self.seq = 0
         self.waiting_for: list[str] = []
-        self.progress_sent: int | None = None
+        # Set by the host: how much every member must have buffered before playback starts.
+        self.ready_ahead = DEFAULT_READY_AHEAD
 
     # ------------------------------------------------------------ playback
 
@@ -226,21 +228,22 @@ class RoomManager:
         media_public = None
         if media is not None:
             media_public = media.public()
-            media_public["uploader_online"] = any(
-                media.id in m.uploads for m in room.members.values()
-            )
-            media_public["ranges"] = media.present_ranges()
+            media_public["host_online"] = self.host_online(room, media)
         return {
             "id": room.id,
             "media": media_public,
             "members": [m.public() for m in room.members.values()],
+            "settings": {"ready_ahead": room.ready_ahead},
         }
+
+    @staticmethod
+    def host_online(room: Room, media: Media) -> bool:
+        return any(media.id in m.hosting for m in room.members.values())
 
     async def set_media(self, room: Room, media: Media) -> None:
         old = room.media_id
         room.media_id = media.id
         room.reset_playback(time.time())
-        room.progress_sent = None
         self.save(room)
         if old and old != media.id:
             await self.store.delete(old)
@@ -326,15 +329,21 @@ class RoomManager:
             self.broadcast(room, {"type": "members", "members": self._members(room)})
             return
 
-        if kind == "uploader":
+        if kind == "host":
             media = self.store.get(str(msg.get("media_id")))
-            if media is not None and media.room_id == room.id and msg.get("token") == media.upload_token:
-                member.uploads.add(media.id)
+            if media is not None and media.room_id == room.id and msg.get("token") == media.host_token:
+                member.hosting.add(media.id)
+                self.broadcast(room, {"type": "room", "room": self.snapshot(room)})
+            return
+
+        if kind == "settings":
+            if room.media_id in member.hosting:
+                room.ready_ahead = min(15.0, max(1.0, _float(msg.get("ready_ahead"), room.ready_ahead)))
                 self.broadcast(room, {"type": "room", "room": self.snapshot(room)})
             return
 
         media = self.media_of(room)
-        duration = media.info["duration"] if media and media.info else None
+        duration = media.duration if media else None
 
         changed = False
         if kind == "play":
@@ -351,50 +360,32 @@ class RoomManager:
 
     def _evaluate(self, room: Room) -> None:
         media = self.media_of(room)
-        duration = media.info["duration"] if media and media.info else None
-        if room.evaluate(time.time(), duration):
+        if room.evaluate(time.time(), media.duration if media else None):
             self.broadcast(room, {"type": "playback", "playback": room.playback()})
 
     @staticmethod
     def _members(room: Room) -> list[dict]:
         return [m.public() for m in room.members.values()]
 
-    # ------------------------------------------------------- media callbacks
+    # ------------------------------------------------------------ media events
 
-    def on_demand(self, media: Media, chunk: int) -> None:
-        room = self.rooms.get(media.room_id)
-        if room is None:
-            return
-        for member in room.members.values():
-            if media.id in member.uploads:
-                self.send(member, {"type": "demand", "media_id": media.id, "chunk": chunk})
-
-    def media_updated(self, media: Media) -> None:
+    def media_event(self, media: Media, message: dict) -> None:
+        """Tell everyone in the media's room about a change of its stream index."""
         room = self.rooms.get(media.room_id)
         if room is not None and room.media_id == media.id:
-            self.broadcast(room, {"type": "room", "room": self.snapshot(room)})
+            self.broadcast(room, {**message, "media_id": media.id})
+
+    def position_of(self, media: Media) -> float:
+        room = self.rooms.get(media.room_id)
+        return room.current_position(time.time()) if room is not None else 0.0
 
     # ------------------------------------------------------------------ tick
 
     def tick(self) -> None:
-        """Called every second: buffering gate timeouts and upload progress."""
+        """Called every second so the buffering gate also reacts to members going silent."""
         for room in list(self.rooms.values()):
-            if not room.members:
-                continue
-            self._evaluate(room)
-            media = self.media_of(room)
-            if media is not None and room.progress_sent != media.received:
-                room.progress_sent = media.received
-                self.broadcast(
-                    room,
-                    {
-                        "type": "progress",
-                        "media_id": media.id,
-                        "received": media.received,
-                        "n_chunks": media.n_chunks,
-                        "ranges": media.present_ranges(),
-                    },
-                )
+            if room.members:
+                self._evaluate(room)
 
     async def cleanup(self, ttl_hours: float) -> None:
         cutoff = time.time() - ttl_hours * 3600

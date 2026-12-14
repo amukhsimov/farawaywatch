@@ -265,28 +265,55 @@ input {
   margin: 4px 0 12px;
 }
 
-.upload {
-  margin-bottom: 12px;
+.field {
+  display: block;
+  margin-top: 10px;
+  font-size: 12px;
+  color: var(--muted);
 }
 
-.upload-bar {
-  position: relative;
-  height: 8px;
-  border-radius: 4px;
-  overflow: hidden;
-  background: rgba(255, 255, 255, 0.08);
+.field:first-of-type {
+  margin-top: 0;
 }
 
-.upload-map div {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  background: var(--ocean);
+.field select {
+  display: block;
+  width: 100%;
+  margin-top: 4px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--panel-border);
+  background: rgba(0, 0, 0, 0.25);
+  color: var(--text);
+  font: inherit;
 }
 
-.upload-text {
-  margin-top: 6px;
+.field select:focus-visible {
+  outline: 2px solid var(--ocean-light);
+  outline-offset: 1px;
+}
+
+.stats {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 12px;
+  margin: 14px 0 0;
   font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.stats dt {
+  color: var(--muted);
+}
+
+.stats dd {
+  margin: 0;
+  text-align: right;
+}
+
+.panel-note {
+  margin-top: 12px;
+  font-size: 12px;
   color: var(--muted);
 }
 
@@ -576,53 +603,31 @@ input {
   flex: 1;
 }
 
-.settings {
-  position: relative;
-}
-
-.settings-menu {
-  position: absolute;
-  right: 0;
-  bottom: 52px;
-  min-width: 280px;
-  padding: 8px 0;
-  border-radius: 12px;
-  background: rgba(20, 28, 40, 0.95);
-}
-
-.menu-title {
-  padding: 6px 16px 8px;
-  font-size: 13px;
-  color: var(--muted);
-}
-
-.menu-item {
-  display: grid;
-  grid-template-columns: 22px 1fr auto;
+.ctrl.preview-toggle {
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
-  width: 100%;
-  padding: 8px 16px;
-  border: 0;
-  background: none;
-  text-align: left;
-  cursor: pointer;
+  gap: 6px;
+  width: auto;
+  height: 32px;
+  padding: 0 12px 0 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  font-size: 13px;
+  white-space: nowrap;
 }
 
-.menu-item:hover {
-  background: rgba(255, 255, 255, 0.08);
+.ctrl.preview-toggle[hidden] {
+  display: none;
 }
 
-.menu-check svg {
-  width: 18px;
-  height: 18px;
-  fill: var(--ocean-light);
-  display: block;
+.ctrl.preview-toggle svg {
+  width: 20px;
+  height: 20px;
 }
 
-.menu-details {
-  font-size: 12px;
-  color: var(--muted);
+.ctrl.preview-toggle.is-on {
+  background: var(--ocean);
+  opacity: 1;
 }
 
 /* Overlays in the middle of the video. */

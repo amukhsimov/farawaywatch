@@ -1,41 +1,15 @@
-export interface AudioTrack {
-  index: number;
-  codec: string;
-  channels: number | null;
-  language: string | null;
-  title: string | null;
-  default: boolean;
-  browser_playable: boolean;
-}
-
-export interface MediaInfo {
-  duration: number;
-  container: string | null;
-  bit_rate: number | null;
-  video: {
-    index: number;
-    codec: string | null;
-    profile: string | null;
-    width: number | null;
-    height: number | null;
-    pix_fmt: string | null;
-  };
-  audio: AudioTrack[];
-  default_audio: number | null;
-}
+import type { RunPublic } from "./sources";
+import type { FragMeta, RunMeta } from "./types";
 
 export interface MediaPublic {
   id: string;
   name: string;
   size: number;
-  chunk_size: number;
-  n_chunks: number;
-  received: number;
-  complete: boolean;
-  info: MediaInfo | null;
-  error: string | null;
-  uploader_online?: boolean;
-  ranges?: [number, number][];
+  duration: number;
+  video: { width: number; height: number; codec: string };
+  cached_bytes: number;
+  host_online?: boolean;
+  runs: RunPublic[];
 }
 
 export interface MemberPublic {
@@ -44,13 +18,19 @@ export interface MemberPublic {
   joined: boolean;
   ready: boolean;
   stalled: boolean;
-  uploading: boolean;
+  host: boolean;
+}
+
+export interface RoomSettings {
+  /** Seconds every member must have buffered before playback starts. */
+  ready_ahead: number;
 }
 
 export interface RoomSnapshot {
   id: string;
   media: MediaPublic | null;
   members: MemberPublic[];
+  settings: RoomSettings;
 }
 
 export interface Playback {
@@ -93,6 +73,8 @@ function postJson(url: string, body: unknown): Promise<Response> {
   });
 }
 
+const mediaUrl = (mediaId: string) => `/api/media/${encodeURIComponent(mediaId)}`;
+
 export const api = {
   config: () => fetch("/api/config").then((r) => parse<{ password_required: boolean }>(r)),
 
@@ -102,32 +84,44 @@ export const api = {
   getRoom: (roomId: string) =>
     fetch(`/api/rooms/${encodeURIComponent(roomId)}`).then((r) => parse<RoomSnapshot>(r)),
 
-  createMedia: (roomId: string, name: string, size: number) =>
-    postJson(`/api/rooms/${encodeURIComponent(roomId)}/media`, { name, size }).then((r) =>
-      parse<{ media: MediaPublic; upload_token: string }>(r),
+  /** Announces the movie that is about to be shared; the file itself stays on this computer. */
+  createMedia: (
+    roomId: string,
+    body: { name: string; size: number; duration: number; video: { width: number; height: number; codec: string } },
+  ) =>
+    postJson(`/api/rooms/${encodeURIComponent(roomId)}/media`, body).then((r) =>
+      parse<{ media: MediaPublic; host_token: string }>(r),
     ),
 
-  resume: (mediaId: string, token: string, size: number, headSha256: string) =>
-    postJson(`/api/media/${encodeURIComponent(mediaId)}/resume`, {
-      token,
-      size,
-      head_sha256: headSha256,
-    }).then((r) => parse<{ ok: boolean; reason?: string; ranges?: [number, number][] }>(r)),
-
-  async putChunk(mediaId: string, index: number, token: string, body: Blob, signal: AbortSignal) {
-    const resp = await fetch(`/api/media/${encodeURIComponent(mediaId)}/chunks/${index}`, {
-      method: "PUT",
-      headers: { "X-Upload-Token": token, "Content-Type": "application/octet-stream" },
-      body,
-      signal,
+  async putInit(mediaId: string, token: string, run: RunMeta, body: Uint8Array): Promise<void> {
+    const params = new URLSearchParams({
+      start: String(run.start),
+      mime: run.mime,
+      label: run.label,
+      floor: run.floor ? "1" : "0",
     });
-    return parse<{ received: number; n_chunks: number }>(resp);
+    const resp = await fetch(`${mediaUrl(mediaId)}/runs/${run.id}/init?${params}`, {
+      method: "PUT",
+      headers: { "X-Host-Token": token, "Content-Type": "application/octet-stream" },
+      body: body as BodyInit,
+    });
+    await parse<{ ok: boolean }>(resp);
   },
 
-  streamUrl(roomId: string, mediaId: string, t: number, audio: number | null, transcodeVideo: boolean) {
-    const params = new URLSearchParams({ media: mediaId, t: t.toFixed(3) });
-    if (audio !== null) params.set("audio", String(audio));
-    if (transcodeVideo) params.set("vt", "1");
-    return `/api/rooms/${encodeURIComponent(roomId)}/stream?${params}`;
+  async putFragment(
+    mediaId: string,
+    token: string,
+    frag: FragMeta,
+    body: Uint8Array,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const params = new URLSearchParams({ start: String(frag.start), end: String(frag.end) });
+    const resp = await fetch(`${mediaUrl(mediaId)}/runs/${frag.run}/frags/${frag.seq}?${params}`, {
+      method: "PUT",
+      headers: { "X-Host-Token": token, "Content-Type": "application/octet-stream" },
+      body: body as BodyInit,
+      signal,
+    });
+    await parse<{ ok: boolean }>(resp);
   },
 };
