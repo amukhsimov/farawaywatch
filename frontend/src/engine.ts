@@ -10,6 +10,8 @@ const RETRY_MS = 1500;
 const MAX_HOLE = 1.0;
 /** A re-encoded version replaces what is buffered from this far ahead of the playhead. */
 const REPLACE_MARGIN = 2.5;
+/** Buffered data ending this far short of where the walk has got to means some of it is gone. */
+const LOST_MARGIN = 1.5;
 
 export interface EngineOptions {
   video: HTMLVideoElement;
@@ -46,7 +48,10 @@ export class Engine {
   private activeRun: number | null = null;
   /** Movie time up to which fragments were appended in the current walk. */
   private cursor: number | null = null;
+  /** From here up to the cursor the walk vouches for the buffer; moves up when old data is freed. */
   private walkStart = 0;
+  /** Where the buffered data was last found to end short of the cursor. */
+  private lostAt: number | null = null;
   /** Where playback is (or is about to be). */
   private target = 0;
   /** Changes whenever the cursor is repositioned; invalidates work in flight. */
@@ -133,7 +138,19 @@ export class Engine {
       const range = this.rangeAt(t);
       this.walkStart = t;
       this.cursor = range ? Math.max(t, range.end - EPS) : t;
+      this.lostAt = null;
       this.generation++;
+    } else {
+      // What the walk appended may be gone again: the browser frees memory on its
+      // own when its buffer fills up. Go on from where the data really ends.
+      const have = t + this.bufferedAhead(t);
+      if (this.lostAt !== null && have > this.lostAt + 0.5) this.lostAt = null;
+      if (have < cursor - LOST_MARGIN && this.lostAt === null) {
+        this.lostAt = have; // still short after this? Then the gap is in the movie itself.
+        this.walkStart = t;
+        this.cursor = Math.max(t, have - EPS);
+        this.generation++;
+      }
     }
     void this.pump();
   }
@@ -186,15 +203,14 @@ export class Engine {
 
       const generation = this.generation;
       const cursor = this.cursor;
-      if (cursor >= this.duration - END_EPS) {
-        await this.endOfStream();
-        return;
-      }
       if (cursor - this.target >= this.maxAhead) return; // enough for now; ensure() resumes us
 
       const frag = this.source.index.locate(cursor + EPS);
       if (!frag) {
-        this.source.want(cursor);
+        // This close to the end nothing but a short last piece can follow; if it is
+        // not there, the stream is complete (should it still arrive, it is appended).
+        if (cursor >= this.duration - END_EPS) await this.endOfStream();
+        else this.source.want(cursor);
         return; // a change of the index wakes us up
       }
 
@@ -306,6 +322,7 @@ export class Engine {
     const behind = this.target - (force ? 3 : KEEP_BEHIND);
     if (ranges.start(0) < behind - (force ? 0.5 : 5)) {
       await this.remove(0, behind);
+      this.forgetRemoved();
       return true;
     }
     if (force) {
@@ -316,11 +333,23 @@ export class Engine {
         const inUse = start <= cursor + 0.1 && end >= this.target - 0.1;
         if (!inUse) {
           await this.remove(start, end);
+          this.forgetRemoved();
           return true;
         }
       }
     }
     return false;
+  }
+
+  /**
+   * After data was removed the walk no longer covers it: a seek back to there has
+   * to load it again. (The browser drops whole groups of pictures, so what is left
+   * may begin later than the removal ended.)
+   */
+  private forgetRemoved(): void {
+    const range = this.rangeAt(this.target);
+    const from = range ? range.start : this.target;
+    if (from > this.walkStart) this.walkStart = from;
   }
 
   private async endOfStream(): Promise<void> {

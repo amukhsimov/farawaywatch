@@ -1,4 +1,5 @@
-import { api, ApiError, type MemberPublic, type Playback, type RoomSnapshot } from "./api";
+import { api, ApiError, type MemberPublic, type Playback, type RoomSnapshot, type YouTubePublic } from "./api";
+import { MseDriver } from "./driver";
 import { Engine } from "./engine";
 import { escapeHtml, formatBytes, formatTime } from "./format";
 import { HostController } from "./host";
@@ -8,6 +9,7 @@ import { RoomSocket, type ServerMessage } from "./socket";
 import { RemoteSource, type FragSource, type RunPublic } from "./sources";
 import { SyncController } from "./sync";
 import type { AudioTrackInfo } from "./types";
+import { parseYouTubeId, YouTubeDriver } from "./youtube";
 
 const NAME_KEY = "fw-name";
 const PREFS_KEY = "fw-host-prefs";
@@ -78,6 +80,11 @@ class RoomPage implements Page {
   private engineNonce = 0;
   private engineError: string | null = null;
 
+  /** The embedded YouTube player, when the room plays a YouTube video and this member has joined. */
+  private youtube: YouTubeDriver | null = null;
+  private youtubeId = "";
+  private youtubeError: string | null = null;
+
   /** Set while this tab shares the movie. */
   private host: HostController | null = null;
   private hostAttachedAt = 0;
@@ -131,6 +138,10 @@ class RoomPage implements Page {
               <div class="file-meta" data-ref="file-meta"></div>
               <button class="btn primary wide" data-ref="pick">${icon("upload")}<span>Выбрать файл</span></button>
               <input type="file" data-ref="file" hidden accept="video/*,.mkv,.mov,.mp4,.m4v,.webm,.ts" />
+              <form class="link-form" data-ref="yt-form">
+                <input data-ref="yt-link" placeholder="Ссылка YouTube" aria-label="Ссылка на видео YouTube" inputmode="url" autocomplete="off" spellcheck="false" />
+                <button class="btn" type="submit">Открыть</button>
+              </form>
               <div class="notice" data-ref="notice"></div>
             </div>
             <div class="panel" data-ref="host-panel" hidden>
@@ -170,13 +181,14 @@ class RoomPage implements Page {
       onSeek: (position) => this.sync.requestSeek(position),
       onJoin: () => {
         this.sync.join();
+        this.buildEngine(); // a YouTube player is created by this click: sound needs a gesture
         this.updateOverlay();
       },
       onTogglePreview: () => this.togglePreview(),
     });
 
     this.socket = new RoomSocket(roomId, this.clientId, name);
-    this.sync = new SyncController(this.player.video, this.socket);
+    this.sync = new SyncController(this.socket);
     this.sync.onAutoplayBlocked = () => this.updateOverlay();
     if (autoJoin) this.sync.join();
     this.socket.on((msg) => this.onMessage(msg));
@@ -196,6 +208,7 @@ class RoomPage implements Page {
     this.socket.close();
     this.sync.destroy();
     this.engine?.destroy();
+    this.youtube?.destroy();
     this.host?.destroy();
     this.player.destroy();
   }
@@ -235,6 +248,12 @@ class RoomPage implements Page {
       const file = fileInput.files?.[0];
       fileInput.value = "";
       if (file) void this.onFilePicked(file);
+    });
+
+    const videoLink = this.ref<HTMLInputElement>("yt-link");
+    this.ref<HTMLFormElement>("yt-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      void this.onLinkEntered(videoLink);
     });
 
     this.ref<HTMLSelectElement>("preset").addEventListener("change", (e) => {
@@ -346,16 +365,19 @@ class RoomPage implements Page {
 
   private applyRoom(): void {
     const media = this.room.media;
+    const youtube = this.room.youtube;
     this.sync.readyAhead = this.room.settings.ready_ahead;
     if (this.host && this.host.mediaId !== media?.id) {
       this.stopHosting();
       this.setNotice(
-        media
-          ? "Фильм в комнате заменили, ваш показ остановлен"
+        media || youtube
+          ? "Видео в комнате заменили, ваш показ остановлен"
           : "Сервер перезапустился и забыл этот показ. Выберите файл заново",
         true,
       );
     }
+    this.player.setEmbedMode(youtube !== null);
+    if (youtube) this.player.setDuration(youtube.duration);
     if (!media) {
       this.remote = null;
     } else {
@@ -374,7 +396,65 @@ class RoomPage implements Page {
     return Boolean(this.host?.original && !this.preview);
   }
 
+  /** Gives the sync loop the player that fits what the room plays now. */
   private buildEngine(): void {
+    const youtube = this.room.youtube;
+    if (youtube) {
+      this.dropEngine();
+      this.buildYouTube(youtube);
+      return;
+    }
+    if (this.youtube) this.dropYouTube();
+    this.buildFileEngine();
+  }
+
+  private buildYouTube(youtube: YouTubePublic): void {
+    if (this.youtube && this.youtubeId === youtube.video_id) return;
+    this.dropYouTube();
+    // Created only once the viewer has joined; until then the screen shows the join button.
+    if (!this.sync.joined) return;
+    this.youtubeError = null;
+    this.youtubeId = youtube.video_id;
+    const driver = new YouTubeDriver(this.player.embedMount, youtube.video_id);
+    driver.onUserToggle = (play) => {
+      // The viewer clicked the picture inside the YouTube frame: same as our play button.
+      const intent = this.sync.playback?.intent_playing ?? false;
+      if (play && !intent) this.sync.requestPlay();
+      else if (!play && intent) this.sync.requestPause();
+    };
+    driver.onDuration = (seconds) =>
+      this.socket.send({ type: "duration", video_id: youtube.video_id, duration: seconds });
+    driver.onError = (message) => {
+      if (driver !== this.youtube) return;
+      this.youtubeError = message;
+      this.sync.leave(); // do not keep the others waiting for a player that cannot play
+      this.updateOverlay();
+    };
+    this.youtube = driver;
+    this.player.setExternal(driver);
+    this.sync.setDriver(driver);
+  }
+
+  private dropYouTube(): void {
+    if (!this.youtube) return;
+    this.youtube.destroy();
+    this.youtube = null;
+    this.youtubeId = "";
+    this.youtubeError = null;
+    this.player.setExternal(null);
+    this.sync.setDriver(null);
+  }
+
+  private dropEngine(): void {
+    if (!this.engine && !this.engineKey) return;
+    this.engine?.destroy();
+    this.engine = null;
+    this.engineError = null;
+    this.engineKey = "";
+    this.sync.setDriver(null);
+  }
+
+  private buildFileEngine(): void {
     const media = this.room.media;
     const host = this.host && this.host.mediaId === media?.id ? this.host : null;
     let source: FragSource | null = null;
@@ -398,7 +478,7 @@ class RoomPage implements Page {
     this.engineError = null;
     this.engineKey = key;
     if (!source || !media) {
-      this.sync.setEngine(null);
+      this.sync.setDriver(null);
       return;
     }
     const engine: Engine = new Engine({
@@ -410,7 +490,7 @@ class RoomPage implements Page {
     });
     this.engine = engine;
     this.player.setDuration(media.duration);
-    this.sync.setEngine(engine, swap ? SWAP_QUIET_MS : 0);
+    this.sync.setDriver(new MseDriver(this.player.video, engine), swap ? SWAP_QUIET_MS : 0);
   }
 
   private onEngineError(engine: Engine, text: string): void {
@@ -437,12 +517,35 @@ class RoomPage implements Page {
 
   // -------------------------------------------------------------- hosting
 
+  private async onLinkEntered(input: HTMLInputElement): Promise<void> {
+    const videoId = parseYouTubeId(input.value);
+    if (!videoId) {
+      this.setNotice("Не похоже на ссылку YouTube", true);
+      return;
+    }
+    if (videoId === this.room.youtube?.video_id) {
+      input.value = "";
+      return;
+    }
+    const occupied = this.room.media !== null || this.room.youtube !== null;
+    if (occupied && !confirm("Заменить текущее видео для всех в комнате?")) return;
+    try {
+      const snapshot = await api.setYouTube(this.roomId, videoId);
+      input.value = "";
+      this.setNotice(null);
+      this.acceptSnapshot(snapshot);
+    } catch (err) {
+      this.setNotice(err instanceof Error ? err.message : String(err), true);
+    }
+  }
+
   private async onFilePicked(file: File): Promise<void> {
     if (this.picking) return;
     const before = this.room.media;
     const grant = before ? loadGrant(before.id) : null;
     const resume = Boolean(before && grant && grant.name === file.name && grant.size === file.size);
-    if (before && !resume && !confirm("Заменить текущий фильм для всех в комнате?")) return;
+    const occupied = before !== null || this.room.youtube !== null;
+    if (occupied && !resume && !confirm("Заменить текущее видео для всех в комнате?")) return;
 
     this.picking = true;
     this.hostFatal = null;
@@ -473,7 +576,10 @@ class RoomPage implements Page {
         mediaId = created.media.id;
         token = created.host_token;
         saveGrant(mediaId, { token, name: file.name, size: file.size });
-        if (this.room.media?.id !== mediaId) this.room.media = { ...created.media, host_online: true };
+        if (this.room.media?.id !== mediaId) {
+          this.room.media = { ...created.media, host_online: true };
+          this.room.youtube = null;
+        }
       }
 
       this.stopHosting();
@@ -537,14 +643,23 @@ class RoomPage implements Page {
 
   private renderFile(): void {
     const media = this.room.media;
+    const youtube = this.room.youtube;
     const pickLabel = this.ref("pick").querySelector("span")!;
     const resumable = Boolean(media && !this.host && loadGrant(media.id));
     pickLabel.textContent = resumable ? "Продолжить показ" : media ? "Выбрать другой файл" : "Выбрать файл";
 
+    if (youtube) {
+      this.ref("file-name").textContent = "Видео с YouTube";
+      const parts = [`youtu.be/${youtube.video_id}`];
+      if (youtube.duration > 0) parts.push(formatTime(youtube.duration));
+      parts.push("каждый смотрит его напрямую с YouTube");
+      this.ref("file-meta").textContent = parts.join(" · ");
+      return;
+    }
     if (!media) {
-      this.ref("file-name").textContent = "Файл не выбран";
+      this.ref("file-name").textContent = "Видео не выбрано";
       this.ref("file-meta").textContent =
-        "Выберите видео на своём компьютере. Файл остаётся у вас: зрителям уходит сжатый поток.";
+        "Выберите видео на своём компьютере (файл остаётся у вас, зрителям уходит сжатый поток) или вставьте ссылку на YouTube.";
       return;
     }
     this.ref("file-name").textContent = media.name;
@@ -625,7 +740,7 @@ class RoomPage implements Page {
           status = "ещё не нажал «Присоединиться»";
           cls = "idle";
         } else if (m.stalled) {
-          status = "буферизация";
+          status = this.room.youtube ? "загрузка или реклама" : "буферизация";
           cls = "wait";
         } else if (this.sync.playback?.paused && !m.ready) {
           status = "загружает";
@@ -650,8 +765,10 @@ class RoomPage implements Page {
       overlay = { kind: "message", text: "Нет соединения с сервером, переподключаемся…", spinner: true };
     } else if (this.preparing && !this.engine) {
       overlay = { kind: "message", text: this.preparing, spinner: true };
-    } else if (!media) {
-      overlay = { kind: "message", text: "Выберите файл справа, чтобы начать" };
+    } else if (!media && !this.room.youtube) {
+      overlay = { kind: "message", text: "Выберите файл или вставьте ссылку YouTube справа, чтобы начать" };
+    } else if (this.youtubeError) {
+      overlay = { kind: "message", text: this.youtubeError, error: true };
     } else if (this.engineError) {
       overlay = { kind: "message", text: this.engineError, error: true };
     } else if (this.hostFatal) {
@@ -659,12 +776,16 @@ class RoomPage implements Page {
     } else if (!this.sync.joined) {
       overlay = { kind: "join" };
     } else if (playback?.intent_playing && playback.paused && playback.waiting_for.length) {
-      const hostGone = !this.host && !media.host_online && this.waitingForStream(playback.position);
+      const hostGone =
+        media !== null && !this.host && !media.host_online && this.waitingForStream(playback.position);
+      const names = playback.waiting_for.join(", ");
       overlay = {
         kind: "message",
         text: hostGone
           ? "Эта часть фильма ещё не отправлена, а тот, кто показывает фильм, сейчас не в комнате"
-          : `Ждём: ${playback.waiting_for.join(", ")}`,
+          : media
+            ? `Ждём: ${names}`
+            : `Ждём: ${names} (загрузка или реклама)`,
         spinner: true,
       };
     }

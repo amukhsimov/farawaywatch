@@ -1,5 +1,9 @@
 """Rooms, members and the shared playback state.
 
+A room plays one source at a time: a movie shared from a member's computer
+(`media_id`, see store.py) or a YouTube video that every member loads in the
+embedded YouTube player (`youtube`). Synchronization is the same for both.
+
 The server owns the playback state: `position` at server time `updated_at`,
 plus `paused`. While playing, everyone computes the expected position as
 position + (server_now - updated_at). A start is scheduled slightly in the
@@ -32,6 +36,17 @@ START_DELAY = 0.6  # seconds between "everyone is ready" and the synchronized st
 STATUS_STALE_AFTER = 15.0  # members that stop reporting are ignored by the gate
 END_EPSILON = 0.3
 DEFAULT_READY_AHEAD = 3.0  # seconds a member must have buffered to count as ready
+MAX_DURATION = 48 * 3600.0
+
+
+@dataclass
+class YouTubeSource:
+    video_id: str
+    # Reported by the first member whose player has loaded the video; 0 until then.
+    duration: float = 0.0
+
+    def public(self) -> dict:
+        return {"video_id": self.video_id, "duration": self.duration}
 
 
 @dataclass
@@ -65,6 +80,7 @@ class Room:
         self.id = room_id
         self.created_at = created_at
         self.media_id = media_id
+        self.youtube: YouTubeSource | None = None
         self.members: dict[str, Member] = {}
         self.last_active = time.time()
         self.intent_playing = False
@@ -189,6 +205,9 @@ class RoomManager:
                 room.position = data.get("position", 0.0)
                 if room.media_id and self.store.get(room.media_id) is None:
                     room.media_id = None
+                youtube = data.get("youtube")
+                if youtube and not room.media_id:
+                    room.youtube = YouTubeSource(str(youtube["video_id"]), float(youtube.get("duration", 0.0)))
                 self.rooms[room.id] = room
             except Exception:  # noqa: BLE001
                 log.exception("Skipping broken room file %s", path)
@@ -198,6 +217,7 @@ class RoomManager:
             "id": room.id,
             "created_at": room.created_at,
             "media_id": room.media_id,
+            "youtube": room.youtube.public() if room.youtube else None,
             "last_active": room.last_active,
             "position": room.current_position(time.time()),
         }
@@ -223,6 +243,15 @@ class RoomManager:
     def media_of(self, room: Room) -> Media | None:
         return self.store.get(room.media_id) if room.media_id else None
 
+    def duration_of(self, room: Room) -> float | None:
+        """Length of what the room plays, or None while there is nothing or it is unknown."""
+        media = self.media_of(room)
+        if media is not None:
+            return media.duration
+        if room.youtube is not None and room.youtube.duration > 0:
+            return room.youtube.duration
+        return None
+
     def snapshot(self, room: Room) -> dict:
         media = self.media_of(room)
         media_public = None
@@ -232,6 +261,7 @@ class RoomManager:
         return {
             "id": room.id,
             "media": media_public,
+            "youtube": room.youtube.public() if room.youtube else None,
             "members": [m.public() for m in room.members.values()],
             "settings": {"ready_ahead": room.ready_ahead},
         }
@@ -243,12 +273,32 @@ class RoomManager:
     async def set_media(self, room: Room, media: Media) -> None:
         old = room.media_id
         room.media_id = media.id
+        room.youtube = None
+        self._forget_hosts(room, keep=media.id)
         room.reset_playback(time.time())
         self.save(room)
         if old and old != media.id:
             await self.store.delete(old)
         self.broadcast(room, {"type": "room", "room": self.snapshot(room)})
         self.broadcast(room, {"type": "playback", "playback": room.playback()})
+
+    async def set_youtube(self, room: Room, video_id: str) -> None:
+        old = room.media_id
+        room.media_id = None
+        room.youtube = YouTubeSource(video_id)
+        self._forget_hosts(room, keep=None)
+        room.reset_playback(time.time())
+        self.save(room)
+        if old:
+            await self.store.delete(old)
+        self.broadcast(room, {"type": "room", "room": self.snapshot(room)})
+        self.broadcast(room, {"type": "playback", "playback": room.playback()})
+
+    @staticmethod
+    def _forget_hosts(room: Room, keep: str | None) -> None:
+        """Nobody hosts a movie that the room no longer plays."""
+        for member in room.members.values():
+            member.hosting.intersection_update({keep} if keep else set())
 
     async def delete(self, room: Room) -> None:
         self.rooms.pop(room.id, None)
@@ -342,8 +392,25 @@ class RoomManager:
                 self.broadcast(room, {"type": "room", "room": self.snapshot(room)})
             return
 
-        media = self.media_of(room)
-        duration = media.duration if media else None
+        if kind == "duration":
+            # A member's YouTube player reports how long the video is. Before playback
+            # the player only knows a rounded value, so a later, slightly shorter
+            # report refines it; anything else is ignored.
+            youtube = room.youtube
+            duration = _float(msg.get("duration"), 0.0)
+            if (
+                youtube is not None
+                and msg.get("video_id") == youtube.video_id
+                and 1.0 <= duration <= MAX_DURATION
+                and (youtube.duration == 0 or 0.05 < youtube.duration - duration < 2.0)
+            ):
+                youtube.duration = duration
+                self.save(room)
+                self.broadcast(room, {"type": "room", "room": self.snapshot(room)})
+                self._evaluate(room)
+            return
+
+        duration = self.duration_of(room)
 
         changed = False
         if kind == "play":
@@ -359,8 +426,7 @@ class RoomManager:
             self.broadcast(room, {"type": "playback", "playback": room.playback()})
 
     def _evaluate(self, room: Room) -> None:
-        media = self.media_of(room)
-        if room.evaluate(time.time(), media.duration if media else None):
+        if room.evaluate(time.time(), self.duration_of(room)):
             self.broadcast(room, {"type": "playback", "playback": room.playback()})
 
     @staticmethod

@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 from starlette.requests import ClientDisconnect
 
 from .config import settings
-from .rooms import RoomManager
+from .rooms import MAX_DURATION, RoomManager
 from .store import Media, MediaStore
 
 logging.basicConfig(
@@ -86,8 +86,12 @@ class VideoInfo(BaseModel):
 class CreateMediaBody(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     size: int = Field(gt=0)
-    duration: float = Field(gt=0, le=48 * 3600)
+    duration: float = Field(gt=0, le=MAX_DURATION)
     video: VideoInfo
+
+
+class YouTubeBody(BaseModel):
+    video_id: str = Field(pattern=r"^[A-Za-z0-9_-]{11}$")
 
 
 @app.get("/api/config")
@@ -120,6 +124,16 @@ async def create_media(room_id: str, body: CreateMediaBody) -> dict:
     media = store.create(room.id, body.name, body.size, body.duration, body.video.model_dump())
     await rooms.set_media(room, media)
     return {"media": media.public(), "host_token": media.host_token}
+
+
+@app.post("/api/rooms/{room_id}/youtube")
+async def set_youtube(room_id: str, body: YouTubeBody) -> dict:
+    """Make the room play a YouTube video. Every member loads it from YouTube directly."""
+    room = rooms.get(room_id)
+    if room is None:
+        raise HTTPException(404, "Комната не найдена")
+    await rooms.set_youtube(room, body.video_id)
+    return rooms.snapshot(room)
 
 
 # -------------------------------------------------------------- stream upload

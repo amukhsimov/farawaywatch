@@ -26,9 +26,19 @@ export interface RoomSettings {
   ready_ahead: number;
 }
 
+/** A YouTube video the room plays; every member loads it from YouTube directly. */
+export interface YouTubePublic {
+  video_id: string;
+  /** Seconds; 0 until some member's player has reported it. */
+  duration: number;
+}
+
 export interface RoomSnapshot {
   id: string;
+  /** A movie shared from a member's computer... */
   media: MediaPublic | null;
+  /** ...or a YouTube video. At most one of the two is set. */
+  youtube: YouTubePublic | null;
   members: MemberPublic[];
   settings: RoomSettings;
 }
@@ -91,6 +101,12 @@ export const api = {
   ) =>
     postJson(`/api/rooms/${encodeURIComponent(roomId)}/media`, body).then((r) =>
       parse<{ media: MediaPublic; host_token: string }>(r),
+    ),
+
+  /** Makes the room play a YouTube video instead of whatever it played before. */
+  setYouTube: (roomId: string, videoId: string) =>
+    postJson(`/api/rooms/${encodeURIComponent(roomId)}/youtube`, { video_id: videoId }).then((r) =>
+      parse<RoomSnapshot>(r),
     ),
 
   async putInit(mediaId: string, token: string, run: RunMeta, body: Uint8Array): Promise<void> {

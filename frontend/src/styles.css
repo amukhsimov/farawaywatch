@@ -110,6 +110,28 @@ input {
   background: rgba(0, 0, 0, 0.25);
 }
 
+.link-form {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.link-form input {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 14px;
+  border: 1px solid var(--panel-border);
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.25);
+  color: var(--text);
+  font: inherit;
+}
+
+.link-form input:focus-visible {
+  outline: 2px solid var(--ocean-light);
+  outline-offset: 1px;
+}
+
 .notice {
   min-height: 1.5em;
   margin-top: 10px;
@@ -396,6 +418,29 @@ input {
   cursor: none;
 }
 
+/* The picture area. In the normal layout it fills the whole player. */
+.player-screen {
+  position: absolute;
+  inset: 0;
+}
+
+.player-embed {
+  position: absolute;
+  inset: 0;
+  display: none;
+}
+
+.player-embed iframe {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+}
+
+.player-status {
+  display: none;
+}
+
 .player-video {
   position: absolute;
   inset: 0;
@@ -444,6 +489,91 @@ input {
 .player:not(.controls-visible) .player-gradient,
 .player:not(.controls-visible) .player-bottom {
   opacity: 0;
+}
+
+/* Embedded third-party player (YouTube): the chrome is docked under the picture
+   and nothing is drawn over the player itself. */
+.player.is-embed {
+  display: flex;
+  flex-direction: column;
+  aspect-ratio: auto;
+  background: var(--panel);
+}
+
+.player.is-embed .player-screen {
+  position: relative;
+  inset: auto;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: #000;
+}
+
+.player.is-embed .player-video,
+.player.is-embed .player-click,
+.player.is-embed .player-flash,
+.player.is-embed .player-gradient,
+.player.is-embed.embed-live .player-center {
+  display: none;
+}
+
+.player.is-embed .player-embed {
+  display: block;
+}
+
+.player.is-embed .player-status {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+}
+
+.player.is-embed .player-status:not(:empty) {
+  padding: 10px 12px 2px;
+}
+
+.player-status .overlay-message {
+  flex-direction: row;
+  gap: 10px;
+  max-width: none;
+  padding: 0;
+  background: none;
+  color: var(--muted);
+}
+
+.player-status .overlay-message.is-error {
+  color: var(--danger);
+}
+
+.player-status .spinner {
+  width: 18px;
+  height: 18px;
+  border-width: 2px;
+}
+
+.player-status .join-button {
+  padding: 8px 18px 8px 12px;
+  font-size: 15px;
+  box-shadow: none;
+}
+
+.player-status .join-button svg {
+  width: 22px;
+  height: 22px;
+}
+
+.player.is-embed .player-bottom {
+  position: static;
+  padding: 6px 12px 0;
+}
+
+.player.is-embed.is-fullscreen {
+  height: 100%;
+}
+
+.player.is-embed.is-fullscreen .player-screen {
+  flex: 1;
+  min-height: 0;
+  aspect-ratio: auto;
 }
 
 /* Progress bar: thin line that thickens on hover, like YouTube's. */

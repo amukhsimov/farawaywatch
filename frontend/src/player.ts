@@ -14,10 +14,25 @@ export type Overlay =
   | { kind: "join" }
   | { kind: "message"; text: string; spinner?: boolean; error?: boolean };
 
+/**
+ * A player that is not the page's own <video>: an embedded third-party frame.
+ * The chrome reads the time from it and passes the volume on.
+ */
+export interface ExternalMedia {
+  currentTime(): number;
+  /** Loaded up to this movie time. */
+  bufferedEnd(): number;
+  setVolume(volume: number, muted: boolean): void;
+}
+
 const HIDE_CONTROLS_MS = 2500;
 const VOLUME_KEY = "fw-volume";
 
-/** YouTube-style player chrome around a <video> element. Playback decisions live elsewhere. */
+/**
+ * YouTube-style player chrome. Normally it lies over the page's own <video>.
+ * For an embedded third-party player it is docked under the picture instead,
+ * and nothing is drawn on top of that player.
+ */
 export class PlayerUI {
   readonly root: HTMLDivElement;
   readonly video: HTMLVideoElement;
@@ -28,6 +43,8 @@ export class PlayerUI {
   private uploaded: [number, number][] | null = null;
   private dragPosition: number | null = null;
   private currentOverlay: Overlay = { kind: "none" };
+  private overlayKey = "";
+  private external: ExternalMedia | null = null;
   private hideTimer: number | undefined;
   private frame = 0;
   private readonly cleanup: (() => void)[] = [];
@@ -40,11 +57,15 @@ export class PlayerUI {
     root.className = "player controls-visible";
     root.tabIndex = 0;
     root.innerHTML = `
-      <video class="player-video" playsinline preload="auto"></video>
-      <div class="player-click" data-ref="click"></div>
-      <div class="player-flash" data-ref="flash"></div>
-      <div class="player-center" data-ref="center"></div>
-      <div class="player-gradient"></div>
+      <div class="player-screen">
+        <video class="player-video" playsinline preload="auto"></video>
+        <div class="player-embed" data-ref="embed"></div>
+        <div class="player-click" data-ref="click"></div>
+        <div class="player-flash" data-ref="flash"></div>
+        <div class="player-center" data-ref="center"></div>
+        <div class="player-gradient"></div>
+      </div>
+      <div class="player-status" data-ref="status"></div>
       <div class="player-bottom">
         <div class="progress" data-ref="progress">
           <div class="progress-track">
@@ -117,25 +138,49 @@ export class PlayerUI {
     this.uploaded = fractions;
   }
 
+  /** Where an embedded player may put its frame. */
+  get embedMount(): HTMLElement {
+    return this.q("embed");
+  }
+
+  /** Docked layout for a source that plays in a third-party frame (controls under the picture). */
+  setEmbedMode(on: boolean): void {
+    this.root.classList.toggle("is-embed", on);
+    if (on) this.root.classList.add("controls-visible");
+  }
+
+  /** Attaches the embedded player that currently occupies the screen, or detaches it. */
+  setExternal(media: ExternalMedia | null): void {
+    this.external = media;
+    this.root.classList.toggle("embed-live", media !== null);
+    media?.setVolume(this.video.volume, this.video.muted);
+    this.setOverlay(this.currentOverlay); // messages move off the picture, or back onto it
+  }
+
   setOverlay(overlay: Overlay): void {
+    // With an embedded player on screen, messages go to the strip under it.
+    const docked = this.external !== null;
     // Called often; re-rendering an unchanged overlay would swallow clicks on its button.
-    if (JSON.stringify(overlay) === JSON.stringify(this.currentOverlay)) return;
-    const center = this.q("center");
+    const key = JSON.stringify([overlay, docked]);
+    if (key === this.overlayKey) return;
+    this.overlayKey = key;
+    this.currentOverlay = overlay;
+    const target = this.q(docked ? "status" : "center");
+    this.q(docked ? "center" : "status").innerHTML = "";
     this.root.classList.toggle("has-overlay", overlay.kind !== "none");
     if (overlay.kind === "none") {
-      center.innerHTML = this.buffering ? `<div class="spinner"></div>` : "";
+      target.innerHTML = !docked && this.buffering ? `<div class="spinner"></div>` : "";
     } else if (overlay.kind === "join") {
-      center.innerHTML = `<button class="join-button">${icon("play")}<span>Присоединиться к просмотру</span></button>`;
-      center.querySelector("button")!.addEventListener("click", (e) => {
+      target.innerHTML = `<button class="join-button">${icon("play")}<span>Присоединиться к просмотру</span></button>`;
+      target.querySelector("button")!.addEventListener("click", (e) => {
         e.stopPropagation();
         this.handlers.onJoin();
       });
     } else {
-      center.innerHTML = `<div class="overlay-message${overlay.error ? " is-error" : ""}">
+      target.innerHTML = `<div class="overlay-message${overlay.error ? " is-error" : ""}">
         ${overlay.spinner ? `<div class="spinner"></div>` : ""}
         <div>${escapeHtml(overlay.text)}</div></div>`;
     }
-    this.currentOverlay = overlay;
   }
 
   /**
@@ -187,10 +232,22 @@ export class PlayerUI {
       video.muted = value === 0;
     });
     this.listen(this.q("preview"), "click", () => this.handlers.onTogglePreview());
+    // The hidden <video> keeps the volume setting also when an embedded player makes the sound.
     video.addEventListener("volumechange", () => {
       this.updateVolumeIcon();
       localStorage.setItem(VOLUME_KEY, String(video.volume));
+      this.external?.setVolume(video.volume, video.muted);
     });
+    // A click inside an embedded player moves keyboard focus into its frame; take it back,
+    // otherwise the keyboard shortcuts stop working.
+    const onBlur = () => {
+      if (!this.external) return;
+      window.setTimeout(() => {
+        if (document.activeElement?.tagName === "IFRAME") this.root.focus({ preventScroll: true });
+      }, 100);
+    };
+    window.addEventListener("blur", onBlur);
+    this.cleanup.push(() => window.removeEventListener("blur", onBlur));
     this.updateVolumeIcon();
 
     // Show controls on activity; hide after a pause in mouse movement while playing.
@@ -252,7 +309,7 @@ export class PlayerUI {
     const video = this.video;
     const seekBy = (delta: number) => {
       if (!this.duration) return;
-      this.handlers.onSeek(Math.min(this.duration, Math.max(0, video.currentTime + delta)));
+      this.handlers.onSeek(Math.min(this.duration, Math.max(0, this.now() + delta)));
       this.showControls();
     };
     switch (e.key) {
@@ -335,7 +392,7 @@ export class PlayerUI {
   private scheduleHide(delay: number): void {
     window.clearTimeout(this.hideTimer);
     this.hideTimer = window.setTimeout(() => {
-      if (this.intentPlaying && this.dragPosition === null) {
+      if (this.intentPlaying && this.dragPosition === null && !this.root.classList.contains("is-embed")) {
         this.root.classList.remove("controls-visible");
       }
     }, delay);
@@ -343,23 +400,33 @@ export class PlayerUI {
 
   // ------------------------------------------------------------------ render
 
+  private now(): number {
+    return this.external ? this.external.currentTime() : this.video.currentTime;
+  }
+
   private render(): void {
     const duration = this.duration;
-    const current = this.dragPosition ?? this.video.currentTime;
+    const position = this.now();
+    const current = this.dragPosition ?? position;
     const fraction = duration ? Math.min(1, current / duration) : 0;
     this.q("played").style.width = `${fraction * 100}%`;
     this.q("thumb").style.left = `${fraction * 100}%`;
     this.q("time").textContent = `${formatTime(current)} / ${formatTime(duration)}`;
 
-    const ranges = this.video.buffered;
     const buffered: [number, number][] = [];
-    for (let i = 0; i < ranges.length && duration; i++) {
-      buffered.push([ranges.start(i) / duration, ranges.end(i) / duration]);
+    if (this.external) {
+      const end = this.external.bufferedEnd();
+      if (duration && end > position) buffered.push([position / duration, Math.min(1, end / duration)]);
+    } else {
+      const ranges = this.video.buffered;
+      for (let i = 0; i < ranges.length && duration; i++) {
+        buffered.push([ranges.start(i) / duration, ranges.end(i) / duration]);
+      }
     }
     this.renderRanges(this.q("buffered"), buffered, "progress-buffered");
     this.renderRanges(this.q("uploaded"), this.uploaded ?? [], "progress-uploaded");
 
-    if (this.currentOverlay.kind === "none") {
+    if (this.currentOverlay.kind === "none" && !this.external) {
       const center = this.q("center");
       const hasSpinner = center.firstElementChild?.classList.contains("spinner") ?? false;
       if (this.buffering !== hasSpinner) center.innerHTML = this.buffering ? `<div class="spinner"></div>` : "";
