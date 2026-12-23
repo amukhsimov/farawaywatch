@@ -339,6 +339,41 @@ input {
   color: var(--muted);
 }
 
+.panel-title.with-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.wait-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--wait);
+}
+
+.wait-note[hidden] {
+  display: none;
+}
+
+.wait-note .spinner {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border-width: 2px;
+  border-top-color: var(--wait);
+}
+
+.wait-names {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .members {
   list-style: none;
   margin: 0;
@@ -813,6 +848,20 @@ input {
 @keyframes spin {
   to {
     transform: rotate(360deg);
+  }
+}
+
+/* The bare spinner on the picture appears only once a wait has lasted a moment:
+   a seek by a few seconds is over before that and leaves the picture clean. */
+.player-center > .spinner {
+  animation:
+    spin 0.9s linear infinite,
+    spinner-in 0.2s 0.5s both;
+}
+
+@keyframes spinner-in {
+  from {
+    opacity: 0;
   }
 }
 

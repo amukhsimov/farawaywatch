@@ -162,7 +162,10 @@ class RoomPage implements Page {
               <div class="panel-note">Не закрывайте вкладку: фильм сжимается и отправляется прямо из неё.</div>
             </div>
             <div class="panel">
-              <div class="panel-title">Зрители</div>
+              <div class="panel-title with-note">
+                <span>Зрители</span>
+                <span class="wait-note" data-ref="waiting" hidden></span>
+              </div>
               <ul class="members" data-ref="members"></ul>
             </div>
             <div class="panel hint">
@@ -743,7 +746,7 @@ class RoomPage implements Page {
           status = this.room.youtube ? "загрузка или реклама" : "буферизация";
           cls = "wait";
         } else if (this.sync.playback?.paused && !m.ready) {
-          status = "загружает";
+          status = this.room.youtube ? "загрузка или реклама" : "загружает";
           cls = "wait";
         }
         return `<li class="member">
@@ -758,7 +761,11 @@ class RoomPage implements Page {
   private updateOverlay(): void {
     const media = this.room.media;
     const playback = this.sync.playback;
-    this.player.setBuffering(this.sync.locallyBuffering);
+    // The room stands still until these members have loaded the next part. Who they
+    // are is shown next to the list of viewers; the picture only gets the spinner.
+    const waitingFor = playback?.intent_playing && playback.paused ? playback.waiting_for : [];
+    this.renderWaiting(waitingFor);
+    this.player.setBuffering(this.sync.locallyBuffering || (this.sync.joined && waitingFor.length > 0));
     let overlay: Overlay = { kind: "none" };
 
     if (this.disconnected) {
@@ -775,21 +782,33 @@ class RoomPage implements Page {
       overlay = { kind: "message", text: this.hostFatal, error: true };
     } else if (!this.sync.joined) {
       overlay = { kind: "join" };
-    } else if (playback?.intent_playing && playback.paused && playback.waiting_for.length) {
-      const hostGone =
-        media !== null && !this.host && !media.host_online && this.waitingForStream(playback.position);
-      const names = playback.waiting_for.join(", ");
+    } else if (
+      playback &&
+      waitingFor.length &&
+      media !== null &&
+      !this.host &&
+      !media.host_online &&
+      this.waitingForStream(playback.position)
+    ) {
+      // Not an ordinary wait: nothing will arrive until the host is back.
       overlay = {
         kind: "message",
-        text: hostGone
-          ? "Эта часть фильма ещё не отправлена, а тот, кто показывает фильм, сейчас не в комнате"
-          : media
-            ? `Ждём: ${names}`
-            : `Ждём: ${names} (загрузка или реклама)`,
+        text: "Эта часть фильма ещё не отправлена, а тот, кто показывает фильм, сейчас не в комнате",
         spinner: true,
       };
     }
     this.player.setOverlay(overlay);
+  }
+
+  /** Who the room is waiting for, in the title of the viewers panel. */
+  private renderWaiting(names: string[]): void {
+    const note = this.ref("waiting");
+    const text = names.length ? `Ждём: ${names.join(", ")}` : "";
+    if (note.dataset.text === text) return;
+    note.dataset.text = text;
+    note.hidden = !text;
+    note.title = text;
+    note.innerHTML = text ? `<span class="spinner"></span><span class="wait-names">${escapeHtml(text)}</span>` : "";
   }
 
   /** True if the server has nothing (yet) for the given movie time. */
